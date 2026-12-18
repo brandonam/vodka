@@ -153,17 +153,6 @@ const ROUTE: Code = Code {
         0x1c,
     ],
 };
-/// `(widget, focused) -> changed`: the widget's focus flag (+0x1c1) set,
-/// and the focus gained or lost message sent to it when it changes. The
-/// title unfocuses a list row by its source's identity, which our copy
-/// shares with Settings, so our row keeps its highlight unless told.
-const SET_FOCUSED: Code = Code {
-    rva: 0x02a3_20b0,
-    entry: &[
-        0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x38, 0x40, 0x8a, 0xa9, 0xc1, 0x01, 0x00, 0x00,
-    ],
-};
-const FOCUSED_FLAG: u64 = 0x1c1;
 /// `(widget) -> non-null for a panel`: only a panel's +0x16c/+0x170 are
 /// children. Optional; without it, the known container classes.
 const IS_PANEL: Code = Code {
@@ -721,7 +710,6 @@ unsafe fn install(base: usize) -> Result<(), String> {
         &COPY_ELEMENT,
         &INSERT_AFTER,
         &FIND_ATTRIBUTE,
-        &SET_FOCUSED,
     ];
     let hooked: [(&Code, usize, &AtomicUsize); 6] = [
         (
@@ -984,8 +972,11 @@ unsafe extern "C" fn attach(node: *mut c_void, root: u64, first: u8) {
     unsafe { original(node, root, first) }
 }
 
+// Only tracks the focus. Never clear our row's highlight with the title's
+// focus setter (0x2a320b0): it writes a flag at +0x1c1, past the end of a
+// 0x1c0-byte row, into the next heap block's header, and the title's
+// allocator later stops on it.
 unsafe extern "C" fn send(widget: u64, message: u64) {
-    let mut unfocus = 0;
     if let Some(base) = ready()
         && widget != 0
         && message != 0
@@ -995,40 +986,13 @@ unsafe extern "C" fn send(widget: u64, message: u64) {
         if class == FOCUS_GAINED_VTABLE as u64 || class == FOCUS_LOST_VTABLE as u64 {
             let gained = class == FOCUS_GAINED_VTABLE as u64;
             let is_row = class_of(base, widget) == Some(ROW_VTABLE as u64);
-            let row = state(|s| {
-                let row = s.row;
-                s.focus(widget, gained, is_row);
-                row
-            });
-            // Another row of the open pause list took the focus: our row,
-            // still flagged focused, gets the title's own unfocus.
-            if gained && is_row && row != 0 && row != widget && still_focused(base, row) {
-                unfocus = row;
-            }
+            state(|s| s.focus(widget, gained, is_row));
         }
     }
     // SAFETY: the trampoline of the function this replaced.
     let original: unsafe extern "C" fn(u64, u64) =
         unsafe { std::mem::transmute(SEND_ORIGINAL.load(Ordering::Acquire)) };
     unsafe { original(widget, message) };
-    if unfocus != 0
-        && let Some(base) = ready()
-    {
-        // SAFETY: compared at install; a live row of the pause list (checked
-        // just before), as the title's own focus changes call it.
-        unsafe {
-            let set: unsafe extern "C" fn(u64, u32) -> u8 =
-                std::mem::transmute(base + SET_FOCUSED.rva);
-            set(unfocus, 0);
-        }
-    }
-}
-
-/// Our row is still a live row of the open pause menu with its focus flag set.
-fn still_focused(base: usize, row: u64) -> bool {
-    crate::mouselook::pause_menu_open()
-        && class_of(base, row) == Some(ROW_VTABLE as u64)
-        && Kernel::read::<1>(row + FOCUSED_FLAG).is_some_and(|[flag]| flag != 0)
 }
 
 unsafe extern "C" fn route(router: *mut c_void, event: u64) -> i32 {
