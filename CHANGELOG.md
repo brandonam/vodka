@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Add **Exit game** after Settings in the game's pause menu (1.0.2.1). A opens the game's own warning screen. Choose **Quit** to end the run through the same clean shutdown as closing the window, or **Cancel** to return. `LARP_PAUSE_EXIT=0` leaves the pause menu as it is. With VISE installed, its pause rows (such as NativeQuit) keep the menu. Pause-row mechanism adapted from [VISE](https://github.com/letilav0/VISE) (MIT; 5TXdYWK, letilav0, keiranross, moreweb), and the idea from [NativeQuit](https://github.com/0xAuro/NativeQuit) by 0xAuro.
+
 ## 0.8.1 - Launcher startup crash fix with mod proxies and native Ultrawide Auto resolution
 
 **Upgrade from v0.8.0.** Keep your shader cache. Zero shader or runtime changes (all 25,904 verified programs and existing driver pipelines stay 100% warm).

@@ -964,6 +964,27 @@ pub(crate) fn pad_screens_supported() -> bool {
     SCREENS.load(Ordering::Acquire) != 0
 }
 
+/// The title's pause menu is up: its HUD component shows, or the title is
+/// paused by the player or a menu. Independent of the mouse settings.
+/// `crate::pause_exit` acts on its row only while this holds, so a focus
+/// left over from a closed pause menu cannot act in another list.
+pub(crate) fn pause_menu_open() -> bool {
+    let base = SCREENS.load(Ordering::Acquire);
+    if base == 0 {
+        return false;
+    }
+    // SAFETY: `SCREENS` is set only for the mapped image of [`BUILD`].
+    unsafe {
+        let byte = |rva: usize| *((base + rva) as *const u8);
+        if byte(USER_PAUSE) != 0 || byte(MENU_PAUSE) != 0 {
+            return true;
+        }
+        hud_table(base).is_some_and(|(entries, count)| {
+            hud_comp_visible(base, entries, count, HUD_PAUSE_MENU).unwrap_or(false)
+        })
+    }
+}
+
 /// Require positive evidence of gameplay. The map hook is optional, so
 /// also check the frontend, pause flags and pause HUD on controller-only runs.
 pub(crate) fn pad_gameplay() -> bool {
