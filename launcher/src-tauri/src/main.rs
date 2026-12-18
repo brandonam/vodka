@@ -12,6 +12,7 @@ mod mods;
 mod pcsetup;
 mod platform;
 mod process;
+mod play_shortcut;
 mod profiles;
 mod quick_play;
 mod runtimes;
@@ -353,12 +354,14 @@ fn save_config(
     app: AppHandle,
     state: State<'_, Launcher>,
     memory: State<'_, window_state::Memory>,
-    config: Config,
+    mut config: Config,
 ) -> Reply<()> {
     let _lock = settings_write(&state.settings_io)?;
+    play_shortcut::keep_saved_flag(&state.base, &mut config);
     reply(platform::ready(&state.base).and_then(|_| config.save(&state.base)))?;
     memory.set_enabled(config.remember_window_state);
     window_state::sync_windows_chrome(&app, &config.theme);
+    play_shortcut::refresh(&app, &config);
     Ok(())
 }
 
@@ -1006,6 +1009,8 @@ fn main() {
             save_config,
             shortcut::create_desktop_shortcut,
             shortcut::remove_desktop_shortcut,
+            play_shortcut::create_play_shortcut,
+            play_shortcut::remove_play_shortcut,
             edit_profile,
             export_profile,
             load_settings,

@@ -42,6 +42,8 @@ pub(crate) struct Capabilities {
     profile: bool,
     agility: bool,
     shortcut: bool,
+    /// Fork: `VODKA Play.lnk` beside vodka.exe is Windows only.
+    play_shortcut: bool,
     required_checks: Vec<&'static str>,
     actions: Vec<&'static str>,
     runtime_dir: Option<PathBuf>,
@@ -66,6 +68,7 @@ pub(crate) fn capabilities(base: &Path, c: &Config) -> Capabilities {
         profile: true,
         agility: true,
         shortcut: true,
+        play_shortcut: cfg!(windows),
         required_checks: vec!["cpu", "gamefiles", "shaders"],
         actions: vec!["play", "shaders", "profile", "update"],
         runtime_dir: root.clone(),

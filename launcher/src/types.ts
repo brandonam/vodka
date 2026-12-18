@@ -97,6 +97,8 @@ export interface PlatformFacts {
   profile: boolean
   agility: boolean
   shortcut: boolean
+  // Fork: "VODKA Play.lnk" beside vodka.exe (Windows only).
+  playShortcut?: boolean
   requiredChecks: string[]
   actions: string[]
   runtimeDir: string | null
