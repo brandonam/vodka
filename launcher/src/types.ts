@@ -72,6 +72,7 @@ export interface LaunchOptions {
   dstorageCacheGb: number | null
   useMfgUnlocker: boolean
   mfgUnlocker: string
+  playShortcut: boolean
 }
 
 export interface Theme {
