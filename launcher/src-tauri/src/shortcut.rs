@@ -1,170 +1,270 @@
-//! A Windows shortcut beside `vodka.exe` that starts the launcher headless
-//! (`vodka-launcher.exe --play`), for Playnite and other front-ends. The
-//! shortcut holds no settings: `--play` reads the saved launcher config and
-//! `settings.ini` at launch, exactly as the Play button does.
-
-use std::path::{Path, PathBuf};
+//! Only explicit UI commands can change the fixed desktop entry. The shortcut
+//! targets this launcher, so moving settings or changing them needs no rewrite.
+use std::{fs, path::Path};
+#[cfg(test)]
+use std::path::PathBuf;
 
 use anyhow::{Context, Result, ensure};
+use serde::Serialize;
+use tauri::{AppHandle, Manager, async_runtime};
 
-use crate::{
-    config::{self, Config},
-    process,
-};
+use crate::{Launcher, Reply, begin_operation, platform::shortcut as platform, reply};
+pub(crate) use crate::platform::instance::launcher_path;
 
-/// The file name of the shortcut, created in the folder `vodka.exe` runs from.
-pub const NAME: &str = "VODKA Play.lnk";
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Outcome {
+    Created,
+    Updated,
+    Removed,
+    Absent,
+}
 
-/// The argument that starts the launcher without a window and plays the game.
-pub const PLAY_ARG: &str = "--play";
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Entry {
+    // Only the Windows installer provides an existing launcher shortcut.
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    Launcher,
+    QuickPlay,
+}
 
-/// Where the shortcut belongs for this configuration: beside `vodka.exe`.
-pub fn path(config: &Config) -> Result<PathBuf> {
+#[tauri::command]
+pub async fn create_desktop_shortcut(app: AppHandle) -> Reply<Outcome> {
+    change(app, false).await
+}
+
+#[tauri::command]
+pub async fn remove_desktop_shortcut(app: AppHandle) -> Reply<Outcome> {
+    change(app, true).await
+}
+
+async fn change(app: AppHandle, remove: bool) -> Reply<Outcome> {
+    async_runtime::spawn_blocking(move || {
+        let state = app.state::<Launcher>();
+        let (_operation, settings) =
+            begin_operation(&state, "Another launcher operation is in progress")?;
+        drop(settings);
+        let desktop = reply(
+            app.path()
+                .desktop_dir()
+                .context("Could not locate the desktop folder"),
+        )?;
+        let exe = reply(launcher_path(&app).context("Could not locate the launcher"))?;
+        reply(edit(&desktop, &exe, remove))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+fn edit(desktop: &Path, exe: &Path, remove: bool) -> Result<Outcome> {
+    ensure!(desktop.is_dir(), "The desktop folder does not exist.");
     ensure!(
-        !config::is_launcher_exe(&config.paths.larp_exe),
-        "VODKA Executable is set to vodka-launcher.exe (the launcher itself). Select vodka.exe in Settings -> Game & Paths."
+        exe.is_absolute() && exe.is_file(),
+        "Could not locate the launcher."
     );
-    Ok(process::runtime_dir(&config.paths.larp_exe)?.join(NAME))
+    let primary = desktop.join(platform::NAME);
+    // Never rebuild an existing launcher link. Even a stock looking .lnk can
+    // contain user metadata that IShellLink cannot reproduce.
+    let mut path = primary;
+    let mut existing = inspect(&path, exe)?;
+    if let Some(second) = platform::ALTERNATE
+        && (matches!(existing, Some((Entry::Launcher, _)))
+            || (existing.is_none() && fs::symlink_metadata(desktop.join(second)).is_ok()))
+    {
+        path = desktop.join(second);
+        existing = inspect(&path, exe)?;
+    }
+    match existing {
+        Some((Entry::Launcher, _)) => {
+            anyhow::bail!("The desktop shortcut is customized. Rename it first.")
+        }
+        Some((Entry::QuickPlay, original)) if remove => remove_checked(&path, exe, original, || {}),
+        // The target, arguments and properties already match. No replacement
+        // is necessary and a concurrent desktop change cannot be overwritten.
+        Some((Entry::QuickPlay, _)) => Ok(Outcome::Updated),
+        None if remove => Ok(Outcome::Absent),
+        None => {
+            let temp = tempfile::Builder::new()
+                .suffix(platform::NAME)
+                .tempfile_in(desktop)
+                .context("Creating a temporary desktop shortcut")?
+                .into_temp_path();
+            platform::write(&temp, exe, Entry::QuickPlay)
+                .context("Writing the desktop shortcut")?;
+            temp.persist_noclobber(&path)
+                .context("Saving the desktop shortcut")?;
+            Ok(Outcome::Created)
+        }
+    }
 }
 
-/// Creates or refreshes the shortcut beside `vodka.exe`, pointing at the
-/// running launcher with `--play`. Returns the shortcut's path.
-pub fn write(config: &Config) -> Result<PathBuf> {
-    let target = path(config)?;
-    let launcher = std::env::current_exe().context("Locating vodka-launcher.exe")?;
-    let working_dir = launcher
-        .parent()
-        .context("The launcher needs a parent directory")?
-        .to_owned();
-    save_link(&target, &launcher, PLAY_ARG, &working_dir)
-        .with_context(|| format!("Creating the shortcut {}", target.display()))?;
-    Ok(target)
+fn inspect(path: &Path, exe: &Path) -> Result<Option<(Entry, same_file::Handle)>> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).context("Checking the desktop shortcut"),
+        Ok(meta) => {
+            if meta.is_file() {
+                let original = same_file::Handle::from_path(path)?;
+                if let Some(entry) = platform::inspect(path, exe)? {
+                    return Ok(Some((entry, original)));
+                }
+            }
+            anyhow::bail!(
+                "Another file or a customized shortcut already exists at {}. Rename it first.",
+                path.display()
+            )
+        }
+    }
 }
 
-#[cfg(windows)]
-fn wide(text: &std::ffi::OsStr) -> Vec<u16> {
-    use std::os::windows::ffi::OsStrExt;
-    text.encode_wide().chain(std::iter::once(0)).collect()
-}
-
-/// Runs `body` on its own thread with COM initialized for that thread, so the
-/// caller's apartment (Tauri's main or worker threads) is never touched.
-#[cfg(windows)]
-fn with_com<T: Send + 'static>(body: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
-    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
-    std::thread::spawn(move || {
-        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
-            .ok()
-            .context("Initializing COM")?;
-        let result = body();
-        unsafe { CoUninitialize() };
-        result
-    })
-    .join()
-    .map_err(|_| anyhow::anyhow!("The shortcut writer stopped unexpectedly"))?
-}
-
-#[cfg(windows)]
-fn save_link(link: &Path, target: &Path, args: &str, working_dir: &Path) -> Result<()> {
-    use windows::{
-        Win32::{
-            System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile},
-            UI::Shell::{IShellLinkW, ShellLink},
-        },
-        core::{Interface, PCWSTR},
-    };
-
-    let link = wide(link.as_os_str());
-    let target = wide(target.as_os_str());
-    let args = wide(args.as_ref());
-    let working_dir = wide(working_dir.as_os_str());
-    let description = wide("Start VODKA with the launcher's current settings".as_ref());
-    with_com(move || unsafe {
-        let shell: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
-        shell.SetPath(PCWSTR(target.as_ptr()))?;
-        shell.SetArguments(PCWSTR(args.as_ptr()))?;
-        shell.SetWorkingDirectory(PCWSTR(working_dir.as_ptr()))?;
-        shell.SetIconLocation(PCWSTR(target.as_ptr()), 0)?;
-        shell.SetDescription(PCWSTR(description.as_ptr()))?;
-        shell
-            .cast::<IPersistFile>()?
-            .Save(PCWSTR(link.as_ptr()), true)?;
-        Ok(())
-    })
-}
-
-#[cfg(not(windows))]
-fn save_link(_link: &Path, _target: &Path, _args: &str, _working_dir: &Path) -> Result<()> {
-    anyhow::bail!("Shortcuts are only supported on Windows")
+fn remove_checked(
+    path: &Path,
+    exe: &Path,
+    original: same_file::Handle,
+    before_verify: impl FnOnce(),
+) -> Result<Outcome> {
+    before_verify();
+    platform::remove(path, exe, &original, || {})?;
+    Ok(Outcome::Removed)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn shortcut_goes_beside_vodka_exe() {
-        let temp = tempfile::tempdir().unwrap();
-        let exe = temp.path().join("vodka.exe");
-        std::fs::write(&exe, b"").unwrap();
-        let mut config = Config::default();
-        config.paths.larp_exe = exe;
-        assert_eq!(path(&config).unwrap(), temp.path().join(NAME));
+    fn fixture() -> (tempfile::TempDir, PathBuf) {
+        let desktop = tempfile::tempdir().unwrap();
+        let exe = desktop
+            .path()
+            .join("Portable VODKA 日本語")
+            .join("vodka-launcher.exe");
+        fs::create_dir(exe.parent().unwrap()).unwrap();
+        fs::write(&exe, b"fixture").unwrap();
+        (desktop, exe)
     }
 
     #[test]
-    fn shortcut_refuses_the_launcher_as_vodka_exe() {
-        let temp = tempfile::tempdir().unwrap();
-        let exe = temp.path().join("vodka-launcher.exe");
-        std::fs::write(&exe, b"").unwrap();
-        let mut config = Config::default();
-        config.paths.larp_exe = exe;
-        assert!(path(&config).is_err());
+    fn shortcut_round_trip_is_idempotent_and_scoped_to_this_installation() {
+        let (desktop, exe) = fixture();
+        let dir = desktop.path();
+        let path = dir.join(platform::NAME);
+        assert_eq!(edit(dir, &exe, false).unwrap(), Outcome::Created);
+        assert!(platform::inspect(&path, &exe).unwrap() == Some(Entry::QuickPlay));
+        assert_eq!(edit(dir, &exe, false).unwrap(), Outcome::Updated);
+        let other = dir.join("other.exe");
+        fs::write(&other, b"other").unwrap();
+        assert!(edit(dir, &other, false).is_err());
+        assert!(edit(dir, &other, true).is_err());
+        assert_eq!(edit(dir, &exe, true).unwrap(), Outcome::Removed);
+        assert!(!path.exists());
+        assert_eq!(edit(dir, &exe, true).unwrap(), Outcome::Absent);
     }
 
     #[cfg(windows)]
     #[test]
-    fn shortcut_round_trips_target_and_arguments() {
-        use windows::{
-            Win32::{
-                System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile, STGM_READ},
-                UI::Shell::{IShellLinkW, ShellLink},
-            },
-            core::{Interface, PCWSTR},
-        };
+    fn existing_launcher_is_preserved_byte_for_byte() {
+        let (desktop, exe) = fixture();
+        let dir = desktop.path();
+        let path = dir.join(platform::NAME);
+        for custom in [false, true] {
+            platform::write(&path, &exe, Entry::Launcher).unwrap();
+            if custom {
+                platform::customize(&path).unwrap();
+            }
+            let original = fs::read(&path).unwrap();
+            assert_eq!(edit(dir, &exe, true).unwrap(), Outcome::Absent);
+            assert_eq!(edit(dir, &exe, false).unwrap(), Outcome::Created);
+            assert_eq!(edit(dir, &exe, false).unwrap(), Outcome::Updated);
+            assert_eq!(fs::read(&path).unwrap(), original);
+            assert!(dir.join(platform::ALTERNATE.unwrap()).is_file());
+            assert_eq!(edit(dir, &exe, true).unwrap(), Outcome::Removed);
+            assert_eq!(fs::read(&path).unwrap(), original);
+        }
+    }
 
-        let temp = tempfile::tempdir().unwrap();
-        let target = temp.path().join("vodka-launcher.exe");
-        std::fs::write(&target, b"").unwrap();
-        let link = temp.path().join(NAME);
-        save_link(&link, &target, PLAY_ARG, temp.path()).unwrap();
-        assert!(link.is_file());
+    #[test]
+    fn a_replacement_during_removal_survives_even_with_identical_contents() {
+        let (desktop, exe) = fixture();
+        let path = desktop.path().join(platform::NAME);
+        for identical in [true, false] {
+            platform::write(&path, &exe, Entry::QuickPlay).unwrap();
+            let replacement = desktop.path().join("incoming");
+            if identical {
+                fs::copy(&path, &replacement).unwrap();
+            } else {
+                fs::write(&replacement, b"private file").unwrap();
+            }
+            let expected = same_file::Handle::from_path(&replacement).unwrap();
+            let (_, original) = inspect(&path, &exe).unwrap().unwrap();
+            let result = remove_checked(&path, &exe, original, || {
+                fs::rename(&replacement, &path).unwrap()
+            });
+            assert!(result.is_err());
+            assert_eq!(same_file::Handle::from_path(&path).unwrap(), expected);
+        }
+    }
 
-        let link_w = wide(link.as_os_str());
-        let (path, args) = with_com(move || unsafe {
-            let shell: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
-            shell
-                .cast::<IPersistFile>()?
-                .Load(PCWSTR(link_w.as_ptr()), STGM_READ)?;
-            let mut path = [0u16; 1024];
-            shell.GetPath(&mut path, std::ptr::null_mut(), 0)?;
-            let mut args = [0u16; 1024];
-            shell.GetArguments(&mut args)?;
-            let text = |buf: &[u16]| {
-                String::from_utf16_lossy(
-                    &buf[..buf.iter().position(|&c| c == 0).unwrap_or(buf.len())],
-                )
-            };
-            Ok((text(&path), text(&args)))
+    #[test]
+    fn removal_preserves_attributes_of_a_read_only_replacement_and_its_hard_link() {
+        let (desktop, exe) = fixture();
+        let path = desktop.path().join(platform::NAME);
+        let replacement = desktop.path().join("incoming");
+        let alias = desktop.path().join("alias");
+        platform::write(&path, &exe, Entry::QuickPlay).unwrap();
+        let (_, original) = inspect(&path, &exe).unwrap().unwrap();
+        fs::write(&replacement, b"keep").unwrap();
+        fs::hard_link(&replacement, &alias).unwrap();
+        let initial = fs::metadata(&alias).unwrap().permissions();
+        let mut read_only = initial.clone();
+        read_only.set_readonly(true);
+        let result = remove_checked(&path, &exe, original, || {
+            fs::rename(&replacement, &path).unwrap();
+            fs::set_permissions(&path, read_only).unwrap();
+        });
+        assert!(result.is_err());
+        assert!(same_file::is_same_file(&path, &alias).unwrap());
+        for file in [&path, &alias] {
+            assert_eq!(fs::read(file).unwrap(), b"keep");
+            assert!(fs::metadata(file).unwrap().permissions().readonly());
+        }
+        fs::set_permissions(alias, initial).unwrap();
+    }
+
+    #[test]
+    fn replacement_at_final_delete_cannot_be_deleted() {
+        let (desktop, exe) = fixture();
+        let path = desktop.path().join(platform::NAME);
+        let replacement = desktop.path().join("incoming");
+        fs::write(&replacement, b"keep").unwrap();
+        platform::write(&path, &exe, Entry::QuickPlay).unwrap();
+        let (_, original) = inspect(&path, &exe).unwrap().unwrap();
+        platform::remove(&path, &exe, &original, || {
+            let moved = fs::rename(&replacement, &path);
+            #[cfg(windows)]
+            assert!(moved.is_err());
+            #[cfg(target_os = "linux")]
+            moved.unwrap();
         })
         .unwrap();
-        assert!(
-            Path::new(&path)
-                .file_name()
-                .unwrap()
-                .eq_ignore_ascii_case("vodka-launcher.exe"),
-            "{path}"
-        );
-        assert_eq!(args, PLAY_ARG);
+        drop(original);
+        #[cfg(windows)]
+        assert_eq!(fs::read(replacement).unwrap(), b"keep");
+        #[cfg(target_os = "linux")]
+        assert_eq!(fs::read(path).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn refuses_unrelated_files_and_missing_desktops() {
+        let (desktop, exe) = fixture();
+        let dir = desktop.path();
+        let path = dir.join(platform::NAME);
+        fs::write(&path, b"personal").unwrap();
+        for remove in [false, true] {
+            assert!(edit(dir, &exe, remove).is_err());
+            assert_eq!(fs::read(&path).unwrap(), b"personal");
+        }
+        let missing = dir.join("missing");
+        assert!(edit(&missing, &exe, false).is_err());
+        assert!(!missing.exists());
     }
 }
